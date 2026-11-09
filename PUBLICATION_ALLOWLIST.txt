@@ -340,6 +340,7 @@ tests/test_wine_lookup_misses.py
 tests/test_wine_bad_ptr.py
 tests/test_wine_root_directory.py
 tests/test_wine_thread_exit.py
+tests/test_wine_wininet_children.py
 wine/ps5/pw_wine_cwd.c
 wine/ps5/pw_wine_cwd.h
 wine/ps5/pw_wine_cwd_libc.c
@@ -792,6 +793,7 @@ wine/patches/1006-win32u-ps5-list-a-mouse-and-a-keyboard-for-raw-input.patch
 wine/patches/1007-ntdll-ps5-report-only-reserved-space-as-free-to-a-32-bit-program.patch
 wine/patches/1008-ntdll-ps5-take-an-ending-thread-out-of-the-in-process-server.patch
 wine/patches/1009-kernel32-ps5-check-a-range-with-virtualquery-in-isbadreadptr.patch
+wine/patches/1010-wininet-change-and-walk-a-handle-s-children-under-one-lock.patch
 wine/ps5/pw_nsiproxy_libc.c
 tests/test_pw_nsiproxy_libc.c
 wine/patches/0985-ntdll-ps5-start-hosted-drivers-without-thread-attach.patch
