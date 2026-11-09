@@ -6,7 +6,8 @@
  * refused at map time. Checks what ntdll's calls do inside and outside the
  * regions, that a console refusing the recipe leaves every call to the
  * host, and where the Unix-side heap takes its blocks from. Built with a
- * 16-slot block table so the heap's lookups collide.
+ * 16-slot block table so the heap's lookups collide, and with tables of
+ * runs small enough to fill.
  */
 #define _GNU_SOURCE
 #include "../wine/ps5/pw_wine_dmem.h"
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -191,6 +193,66 @@ static void test_refused(void)
         _exit(0);
     }
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
+/* More runs than the static table holds: the mapped table takes them all.
+ * With no flexible memory for it, the static table is used, and the commit
+ * past it fails with ENOMEM and leaves its page reserved. Every other
+ * physical page is taken first, so no two commits join into one run. */
+static void test_run_table(void)
+{
+    for (int no_flexible = 0; no_flexible < 2; no_flexible++) {
+        const unsigned pages = PW_WINE_DMEM_RUNS + 8;
+        pid_t child = fork();
+        int status;
+
+        if (!child) {
+            uint8_t *base = space_for(pages);
+            unsigned committed = 0;
+
+            assert(2 * pages + 2 <= PHYS_PAGES && PW_WINE_DMEM_MAPPED_RUNS > pages);
+            setenv("WINE_PS5_HEAP_FLEXIBLE", "1", 1);
+            assert(!sceKernelReserveVirtualRange((void **)&base, pages * PAGE, 0x90, PAGE));
+            if (no_flexible) {
+                /* Room for the self-check's bookkeeping, not for the mapped table. */
+                char line[256];
+                unsigned long kib = 0;
+                FILE *f = fopen("/proc/self/status", "r");
+                struct rlimit limit;
+
+                assert(f);
+                while (fgets(line, sizeof(line), f))
+                    if (sscanf(line, "VmSize: %lu kB", &kib) == 1) break;
+                fclose(f);
+                assert(kib && (size_t)PW_WINE_DMEM_MAPPED_RUNS * sizeof(PwWineDmemRun) > (512 << 10));
+                limit.rlim_cur = limit.rlim_max = (rlim_t)kib * 1024 + (512 << 10);
+                assert(!setrlimit(RLIMIT_AS, &limit));
+            }
+            __wine_ps5_dmem_region(base, pages * PAGE);
+            for (unsigned p = 1; p < PHYS_PAGES; p += 2) allocated[p] = 1;
+            for (unsigned i = 0; i < pages; i++) {
+                uint8_t *at = base + (size_t)i * PAGE;
+                errno = 0;
+                if (__wine_ps5_mmap(at, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                                    -1, 0) != at) {
+                    assert(errno == ENOMEM && !free_space(at, PAGE));
+                    break;
+                }
+                assert(at[0] == 0 && at[PAGE - 1] == 0);
+                at[0] = (uint8_t)i;
+                committed++;
+            }
+            assert(committed == (no_flexible ? PW_WINE_DMEM_RUNS : pages));
+            for (unsigned i = 0; i < committed; i++) assert(base[(size_t)i * PAGE] == (uint8_t)i);
+            {
+                uint64_t counters[COUNTERS] = { 0 };
+                assert(__wine_ps5_memory_stats(counters, COUNTERS) == COUNTERS && counters[2] == committed);
+            }
+            assert(!__wine_ps5_munmap(base, pages * PAGE));
+            _exit(0);
+        }
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
 }
 
 static void heap_counters(uint64_t *direct, uint64_t *spilled)
@@ -446,6 +508,7 @@ int main(void)
     assert(phys_fd >= 0 && !ftruncate(phys_fd, (off_t)PHYS_PAGES * PAGE));
     test_refused();
     test_heap_defaults();
+    test_run_table();
     setenv("WINE_PS5_HEAP_HEADROOM_MB", "4", 1);
     setenv("WINE_PS5_HEAP_SPILL_MB", "3", 1);
 

@@ -41,8 +41,20 @@ enum {
     MEMORY_TYPE = 0x0c,       /* as ps5-xash3d's heap */
     CPU_READ_WRITE = 0x03,
     CPU_GPU_READ_WRITE = 0xf2,  /* what ps5-xash3d's heap maps with */
-    RUNS = 32768,
 };
+
+/* The table of runs: one entry for each stretch of direct memory behind
+ * Wine's commits. A program that commits in many small pieces needs far
+ * more entries than its memory suggests, and once the table is full every
+ * commit fails while most memory is still free. The table is mapped from
+ * flexible memory when the first region is taken (24 bytes a run, 6 MiB);
+ * the static one is the fallback. The host test builds both smaller. */
+#ifndef PW_WINE_DMEM_RUNS
+#define PW_WINE_DMEM_RUNS 32768
+#endif
+#ifndef PW_WINE_DMEM_MAPPED_RUNS
+#define PW_WINE_DMEM_MAPPED_RUNS 262144
+#endif
 
 /* WINE_PS5_WAIT_WATCHDOG: a direct-memory call slower than 50 ms is
  * logged (prospero-win#250). */
@@ -138,7 +150,7 @@ static int release(void *context, int64_t offset, size_t bytes)
 
 static const PwWineDmemOps ops = { NULL, PAGE, reserve, allocate, map, protect, unmap, release };
 static PwWineDmem dmem;
-static PwWineDmemRun runs[RUNS];
+static PwWineDmemRun runs[PW_WINE_DMEM_RUNS];
 /* 0 before the self-check, 1 in use, -1 refused: every call passes. */
 static int state;
 
@@ -453,9 +465,24 @@ static void heap_use_direct_memory(void)
  * address outside those areas: the console does not back a bare reservation
  * when it is protected, so committing one would leave it without memory.
  * Such a region is dropped again when it is unmapped. */
+static int dmem_init(void)
+{
+    const size_t bytes = (size_t)PW_WINE_DMEM_MAPPED_RUNS * sizeof(PwWineDmemRun);
+    void *table = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+
+    if (table != MAP_FAILED) {
+        if (!pw_wine_dmem_init(&dmem, &ops, table, PW_WINE_DMEM_MAPPED_RUNS, 1)) return 0;
+        munmap(table, bytes);
+        return -1;
+    }
+    fprintf(stderr, "wine-ps5: direct memory keeps %u runs (no flexible memory for %u)\n",
+            (unsigned)PW_WINE_DMEM_RUNS, (unsigned)PW_WINE_DMEM_MAPPED_RUNS);
+    return pw_wine_dmem_init(&dmem, &ops, runs, PW_WINE_DMEM_RUNS, 1);
+}
+
 void __wine_ps5_dmem_region(void *base, size_t size)
 {
-    if (!state && pw_wine_dmem_init(&dmem, &ops, runs, RUNS, 1)) state = -1;
+    if (!state && dmem_init()) state = -1;
     if (state < 0) return;
     if (pw_wine_dmem_add_region(&dmem, (uintptr_t)base, size, 1)) {
         fprintf(stderr, "wine-ps5: no direct memory region for %p, %zu bytes\n", base, size);
