@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Mon, 9 Nov 2026 18:30:00 +0000
+Subject: [PATCH] kernel32: Check a range with VirtualQuery in IsBadReadPtr and
+ IsBadWritePtr in a PS5 title.
+
+IsBadReadPtr reads the range, and IsBadWritePtr writes it, under an
+exception handler, and answers TRUE when that faults. In a PS5 title the
+system's modules and Wine's own .prx modules are execute-only, and
+reading them is not a fault the handler sees: the kernel ends the
+process (SYSTEM_XO_VIOLATION). Resident Evil 7 calls IsBadReadPtr on
+such an address the first time it runs, and the console closed it every
+time.
+
+In a title (the starter sets WINE_PS5_NTDLL_DIR, as for patch 0971) both
+functions now ask VirtualQuery instead and never touch the memory: TRUE
+unless every region in the range is committed, not a guard page or
+PAGE_NOACCESS, and readable (or writable). A range that wraps, or an
+address VirtualQuery does not know, is TRUE. A zero size and a NULL
+pointer keep their answers, and outside a title nothing changes.
+---
+ dlls/kernel32/virtual.c | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/dlls/kernel32/virtual.c b/dlls/kernel32/virtual.c
+index bc72ff1..77d1150 100644
+--- a/dlls/kernel32/virtual.c
++++ b/dlls/kernel32/virtual.c
+@@ -57,6 +57,41 @@ static LONG WINAPI badptr_handler( EXCEPTION_POINTERS *eptr )
+     return EXCEPTION_CONTINUE_SEARCH;
+ }
+ 
++/* In a PS5 title the system's modules and Wine's own .prx modules are
++ * execute-only, and reading them is not a fault an exception handler sees:
++ * the kernel ends the process. There a range is checked with VirtualQuery
++ * instead and never touched: committed, not a guard page and with the
++ * access asked for in every region it spans. The title's Wine starter sets
++ * WINE_PS5_NTDLL_DIR (as for kernelbase's debugger, patch 0971). */
++#define READ_ACCESS  (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | \
++                      PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
++#define WRITE_ACCESS (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
++
++static BOOL query_only(void)
++{
++    static LONG state = -1;
++
++    if (state == -1) state = GetEnvironmentVariableW( L"WINE_PS5_NTDLL_DIR", NULL, 0 ) > 0;
++    return state;
++}
++
++static BOOL bad_by_query( const void *ptr, UINT_PTR size, DWORD access )
++{
++    UINT_PTR at = (UINT_PTR)ptr, end = at + size;
++    MEMORY_BASIC_INFORMATION info;
++
++    if (end <= at) return TRUE;
++    while (at < end)
++    {
++        if (!VirtualQuery( (const void *)at, &info, sizeof(info) ) || !info.RegionSize ||
++            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
++            !(info.Protect & access))
++            return TRUE;
++        at = (UINT_PTR)info.BaseAddress + info.RegionSize;
++    }
++    return FALSE;
++}
++
+ /***********************************************************************
+  *             IsBadReadPtr   (KERNEL32.@)
+  *
+@@ -73,6 +108,7 @@ BOOL WINAPI IsBadReadPtr( LPCVOID ptr, UINT_PTR size )
+ {
+     if (!size) return FALSE;  /* handle 0 size case w/o reference */
+     if (!ptr) return TRUE;
++    if (query_only()) return bad_by_query( ptr, size, READ_ACCESS );
+     __TRY
+     {
+         volatile const char *p = ptr;
+@@ -115,6 +151,7 @@ BOOL WINAPI IsBadWritePtr( LPVOID ptr, UINT_PTR size )
+ {
+     if (!size) return FALSE;  /* handle 0 size case w/o reference */
+     if (!ptr) return TRUE;
++    if (query_only()) return bad_by_query( ptr, size, WRITE_ACCESS );
+     __TRY
+     {
+         volatile char *p = ptr;
