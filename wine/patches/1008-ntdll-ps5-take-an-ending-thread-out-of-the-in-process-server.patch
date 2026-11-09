@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: prospero-win <prospero-win@invalid>
+Date: Mon, 9 Nov 2026 18:00:00 +0000
+Subject: [PATCH] ntdll: Take an ending thread out of the in-process server on
+ PS5.
+
+Patch 0882 has pthread_exit_wrapper call unregister_inprocess_thread,
+so a thread that ends leaves the in-process server's thread table
+(pw_wine_threads, 1024 entries). The call is under
+#ifdef WINE_INPROCESS_SERVER, which only server.c defines (for every
+PS5 build, patches 0110 and 0111). In thread.c it is compiled out:
+nothing calls unregister_inprocess_thread, and every thread a process
+ever starts keeps its entry.
+
+After 1024 threads each new one logs "cannot register thread N with the
+in-process server" and cannot be suspended, woken or ended by the
+server. I Am Cat reached it at 116 live threads (it starts and ends
+threads all the time), then hit a critical section timeout or crashed.
+
+thread.c now makes the call on every PS5 build, the same test server.c
+uses to define the function.
+---
+ dlls/ntdll/unix/thread.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 80e2367..a718e48 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1116,7 +1116,9 @@ static void contexts_from_server( CONTEXT *context, struct context_data server_c
+ static DECLSPEC_NORETURN void pthread_exit_wrapper( int status )
+ {
+     struct thread_data *data = get_thread_data();
+-#ifdef WINE_INPROCESS_SERVER
++#if defined(__PROSPERO__) || defined(WINE_INPROCESS_SERVER)
++    /* server.c runs the server in-process on every PS5 build; only it
++     * defines WINE_INPROCESS_SERVER, so the PS5 test is made here too. */
+     extern void unregister_inprocess_thread(void);
+     unregister_inprocess_thread();
+ #endif
